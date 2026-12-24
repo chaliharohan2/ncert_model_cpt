@@ -25,19 +25,25 @@ at a learning rate 20x lower than stage 1. The book knowledge sits in weights th
 objective has no reason to move, though it can still erode, so every checkpoint is
 scored on the book evals again.
 
-The trainer is TRL's DistillationTrainer (trl 1.13), with three changes made here:
+The trainer is TRL's DistillationTrainer (trl 1.13), with two changes made here:
   - Stop token. Gemma's tokenizer has eos = <eos>, but a chat turn ends with
     <end_of_turn>. TRL stops generation, and masks the loss, at the tokenizer's eos,
     so the student would run past the end of its turn and be trained on that text.
     The tokenizer used here has eos set to <end_of_turn>.
-  - Generation runs under bf16 autocast, the same precision as the training forward
-    pass, so sampling is faster and the answers come from the same model the loss sees.
   - Sample completions are written to completions.jsonl in --out instead of being
     printed as rich tables.
 
-Both models are loaded in fp32 (like train_mixed.py). The prompt is rendered with
-Gemma's own chat template; the stage-1 checkpoint renders identically, and that is
-checked at startup.
+Precision (measured on a tiny Gemma, 2026-12-24). Both models hold fp32 weights,
+like train_mixed.py. bf16=True makes accelerate wrap the model's forward() in bf16
+autocast, so generation (which calls forward) runs in bf16. TRL's loss does not call
+forward(): to avoid building the full 262k-vocab logits it runs the backbone
+directly and projects to the vocabulary in chunks, which bypasses that wrapper. So
+the student and teacher passes that compute the loss run in fp32: exact, but slower
+than bf16. An earlier version also wrapped generation in autocast; that was a no-op
+and was removed.
+
+The prompt is rendered with Gemma's own chat template; the stage-1 checkpoint
+renders identically, and that is checked at startup.
 
 Memory: student weights + grads + AdamW (16 GB) + teacher (4 GB) + activations. Run
 under the watchdog:
@@ -76,18 +82,11 @@ TEMPLATE_PROBES = [
 
 
 class Distiller(DistillationTrainer):
-    """DistillationTrainer with bf16 sampling and completions logged to a jsonl file."""
+    """DistillationTrainer that writes sample completions to a jsonl file."""
 
-    def __init__(self, *args, gen_autocast=True, completions_path=None, **kw):
+    def __init__(self, *args, completions_path=None, **kw):
         super().__init__(*args, **kw)
-        self.gen_autocast = gen_autocast
         self.completions_path = completions_path
-
-    def _generate_single_turn(self, *args, **kw):
-        if not self.gen_autocast:
-            return super()._generate_single_turn(*args, **kw)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            return super()._generate_single_turn(*args, **kw)
 
     def log(self, logs, start_time=None):
         # let the parent average and log the metrics, but not print rich tables
@@ -126,25 +125,43 @@ def load_prompts(path, dry_run, n_dry, tok):
 
 def main():
     ap = argparse.ArgumentParser()
+    # the model being trained: the stage-1 checkpoint chosen from the epoch evals
     ap.add_argument("--student", default=STUDENT)
+    # the frozen model whose behaviour the student is pulled back toward
     ap.add_argument("--teacher", default=TEACHER)
     ap.add_argument("--prompts", default=f"{ROOT}/dataset/distill_prompts_v2.jsonl")
     ap.add_argument("--out", default=f"{ROOT}/ncert_model_distill/models/gemma_3_1B_ncert_distill_v1")
+    # peak learning rate for AdamW. TRL's default for full fine-tuning; 20x below stage
+    # 1's 2e-5, because the goal is a small correction, not new learning
     ap.add_argument("--lr", type=float, default=1e-6)
     ap.add_argument("--lr-scheduler", default="constant_with_warmup",
                     help="constant after warmup, so checkpoints along the run differ only in "
                          "how long they trained")
+    # optimizer steps over which the LR ramps from 0 to --lr, so the first updates
+    # (made before AdamW's moment estimates settle) stay small
     ap.add_argument("--warmup-steps", type=int, default=10)
+    # prompts per optimizer step. The batch per forward pass is 1 (memory), so this
+    # is also the effective batch. TRL generates all 16 answers at once at the start
+    # of each step, then runs 16 forward/backward passes over them
     ap.add_argument("--grad-accum", type=int, default=16, help="prompts per optimizer step")
     ap.add_argument("--max-steps", type=int, default=-1, help="-1 = one pass over the prompts")
+    # a checkpoint (weights only, ~4 GB) every this many optimizer steps
     ap.add_argument("--save-steps", type=int, default=100)
     ap.add_argument("--max-completion-tokens", type=int, default=2048,
                     help="matches the replay set and eval_retention, so normal long answers "
                          "finish and the student is trained on how they end")
+    # which divergence: 1.0 = reverse KL(student || teacher), the on-policy distillation
+    # objective; 0.0 = forward KL(teacher || student); in between = generalized JSD
     ap.add_argument("--beta", type=float, default=1.0, help="1.0 = reverse KL, 0.0 = forward KL")
+    # sampling temperature for the student's answers, and the softmax temperature for
+    # both distributions in the loss. 1.0 = the models' real distributions: lower would
+    # sample answers the student would not normally give, which is no longer on-policy
     ap.add_argument("--temperature", type=float, default=1.0)
+    # hard cap on this process's CUDA memory: going over raises an OOM error in this
+    # process instead of exhausting the machine's shared memory
     ap.add_argument("--cuda-mem-cap-gb", type=float, default=26)
-    ap.add_argument("--gen-autocast", action=argparse.BooleanOptionalAction, default=True)
+    # seeds the prompt shuffle and the sampling; same seed = same prompts in the same
+    # order, which is what makes the LR sweep runs comparable
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--dry-run", action="store_true", help="4 steps on the longest prompts, scratch dir")
     ap.add_argument("--selftest", action="store_true",
@@ -189,31 +206,46 @@ def main():
     assert next(student.parameters()).dtype == torch.float32
 
     cfg = DistillationConfig(
-        output_dir=a.out,
-        learning_rate=a.lr,
-        lr_scheduler_type=a.lr_scheduler,
-        warmup_steps=a.warmup_steps,
-        per_device_train_batch_size=1,
-        gradient_accumulation_steps=a.grad_accum,
-        num_train_epochs=1,
-        max_steps=a.max_steps,
-        max_completion_length=a.max_completion_tokens,
-        temperature=a.temperature,
-        top_p=1.0,
-        top_k=0,
-        beta=a.beta,
-        bf16=True,
-        gradient_checkpointing=True,
-        logging_steps=1,
-        save_strategy="steps",
+        output_dir=a.out,                         # checkpoints, manifest, completions.jsonl
+        learning_rate=a.lr,                       # peak LR (see --lr)
+        lr_scheduler_type=a.lr_scheduler,         # constant after warmup (see --lr-scheduler)
+        warmup_steps=a.warmup_steps,              # LR ramp length in optimizer steps
+        per_device_train_batch_size=1,            # sequences per forward/backward pass. 1 keeps
+                                                  # memory down: activations for one 2.8k-token
+                                                  # sequence at a time
+        gradient_accumulation_steps=a.grad_accum, # passes summed into one optimizer step; also
+                                                  # how many answers TRL generates per step
+        num_train_epochs=1,                       # at most one pass over the prompts
+        max_steps=a.max_steps,                    # -1 = run the whole pass; >0 stops early
+        max_completion_length=a.max_completion_tokens,  # longest answer the student may write
+        temperature=a.temperature,                # sampling + loss temperature (see --temperature)
+        top_p=1.0,                                # no nucleus cut-off: sample from the full
+        top_k=0,                                  # distribution (0 = top-k off), so the student
+                                                  # is trained on what it would really produce
+        beta=a.beta,                              # 1.0 = reverse KL (see --beta)
+        bf16=True,                                # bf16 mixed precision: accelerate wraps the
+                                                  # model's forward() in bf16 autocast while
+                                                  # weights, grads and AdamW stay fp32. Reaches
+                                                  # generation, not TRL's loss pass (see top)
+        gradient_checkpointing=True,              # keep only each layer's input in the forward
+                                                  # pass and recompute the rest in the backward:
+                                                  # ~30% more compute, far less activation memory
+        logging_steps=1,                          # log loss/lengths every optimizer step
+        save_strategy="steps",                    # save every save_steps optimizer steps
         save_steps=a.save_steps,
-        save_only_model=True,
-        log_completions=True,
-        report_to="none",
-        seed=a.seed,
-        shuffle_dataset=not a.dry_run,
-        weight_decay=0.0,
-        max_grad_norm=1.0,
+        save_only_model=True,                     # weights only (4 GB), no optimizer state
+                                                  # (12 GB more): checkpoints are for evaluating,
+                                                  # not resuming
+        log_completions=True,                     # collect sample answers (written by Distiller.log)
+        report_to="none",                         # no wandb/tensorboard
+        seed=a.seed,                              # prompt shuffle + sampling (see --seed)
+        shuffle_dataset=not a.dry_run,            # dry run keeps the longest-first order
+        weight_decay=0.0,                         # no pull toward zero: the goal is to stay near
+                                                  # the stage-1 weights, not shrink them
+        max_grad_norm=1.0,                        # clip the gradient to norm 1 before each update.
+                                                  # The dry run's raw norms were 8-11, so this is
+                                                  # active; it stops a few odd answers from
+                                                  # dominating a step
     )
     trainer = Distiller(
         model=student,
@@ -222,7 +254,6 @@ def main():
         train_dataset=ds,
         processing_class=tok,
         callbacks=[FreeMemoryAroundSaves()],
-        gen_autocast=a.gen_autocast,
         completions_path=os.path.join(a.out, "completions.jsonl"),
     )
 

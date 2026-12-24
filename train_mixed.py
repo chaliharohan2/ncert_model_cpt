@@ -328,13 +328,20 @@ def show(tok, ex, title):
 # ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser()
+    # starting model: the instruction-tuned gemma, so chat behaviour is there from step 0
     ap.add_argument("--model", default=DEFAULTS["model"])
+    # book text (raw chapters, paraphrases, fact rewrites...): plain next-token loss on every token
     ap.add_argument("--cpt", default=DEFAULTS["cpt"])
+    # book Q&A conversations: loss on the assistant turns only
     ap.add_argument("--sft", default=DEFAULTS["sft"])
+    # general conversations answered by gemma-3-1b-it itself, so training on them
+    # rehearses the original behaviour instead of teaching a new one
     ap.add_argument("--replay", default=DEFAULTS["replay"])
     ap.add_argument("--out", default=DEFAULTS["out"])
+    # field holding the text in cpt rows (None = guess from the usual names)
     ap.add_argument("--cpt-text-key", default=None)
 
+    # peak learning rate for AdamW, reached after warmup, then cosine-decayed to 0
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--epochs", type=int, default=6,
                     help="the v3 book data is ~3x v2's and every fact has ~5 rewrites, so each "
@@ -343,11 +350,14 @@ def main():
     # (262k x 2094 tokens, fp32) are only built for one sequence at a time. With 2 x 8
     # the run does not fit a 30 GB memory limit.
     ap.add_argument("--batch-size", type=int, default=1)
-    ap.add_argument("--grad-accum", type=int, default=16)   # effective batch 16
+    # forward/backward passes summed into one optimizer step: effective batch = 1 x 16
+    ap.add_argument("--grad-accum", type=int, default=16)
+    # book text is cut into windows of this many tokens; each window is one example
     ap.add_argument("--block", type=int, default=1024, help="CPT window length")
     ap.add_argument("--max-length", type=int, default=4096,
                     help="records longer than this are dropped. build_replay_set.py prints the "
                          "longest replay record; keep this above it")
+    # seeds the epoch shuffles and the replay draw, so a run can be reproduced exactly
     ap.add_argument("--seed", type=int, default=64)
 
     ap.add_argument("--replay-token-frac", type=float, default=0.40,
@@ -360,9 +370,14 @@ def main():
                     help="comma-separated cpt_pool row types to leave out of the raw-text "
                          "stream ('' for none)")
 
+    # LoRA instead of a full fine-tune (not the main path; kept for comparison):
+    # train small low-rank adapters and freeze the base weights
     ap.add_argument("--lora", action="store_true")
+    # adapter rank: each adapted matrix gets an r-dimensional update (capacity)
     ap.add_argument("--lora-r", type=int, default=32)
+    # adapter update is scaled by alpha / r (here 2x)
     ap.add_argument("--lora-alpha", type=int, default=64)
+    # dropout on the adapter input during training
     ap.add_argument("--lora-dropout", type=float, default=0.05)
 
     ap.add_argument("--cuda-mem-cap-gb", type=float, default=26,
@@ -463,7 +478,7 @@ def main():
         show(tok, ex, s)
     print()
 
-    # fp32 master weights, with bf16=True autocasting the forward pass. The dtype must be
+    # fp32 master weights, with bf16=True autocasting forward(). The dtype must be
     # given: transformers 5 loads in the checkpoint's own dtype (bf16 for gemma-3), and
     # pure-bf16 weights round away most updates at a 2e-5 learning rate.
     # Loaded straight onto the GPU: a CPU copy first would add ~4 GB of RSS, and on this
@@ -491,25 +506,33 @@ def main():
     # cosine schedule therefore spans the whole run, exactly as it did with
     # num_train_epochs=N, and a checkpoint is saved at each epoch boundary.
     args = TrainingArguments(
-        output_dir=a.out,
-        learning_rate=a.lr,
-        num_train_epochs=1,
-        max_steps=50 if a.dry_run else -1,
-        per_device_train_batch_size=a.batch_size,
-        gradient_accumulation_steps=a.grad_accum,
+        output_dir=a.out,               # checkpoints and trainer state
+        learning_rate=a.lr,             # peak LR (see --lr)
+        num_train_epochs=1,             # one pass over the pre-built list, which already holds
+                                        # all --epochs epochs (see the comment above)
+        max_steps=50 if a.dry_run else -1,   # -1 = the whole list
+        per_device_train_batch_size=a.batch_size,   # sequences per forward/backward pass
+        gradient_accumulation_steps=a.grad_accum,   # passes per optimizer step
         train_sampling_strategy="sequential",   # the epoch lists are already shuffled
-        lr_scheduler_type="cosine",
-        warmup_steps=0.03,              # a float < 1 is a ratio of total steps (transformers 5
-                                        # removed warmup_ratio)
-        logging_steps=10,
+        lr_scheduler_type="cosine",     # LR follows half a cosine from the peak down to 0
+                                        # over the run: big steps early, small at the end
+        warmup_steps=0.03,              # LR ramps up over the first 3% of steps. A float < 1 is
+                                        # a ratio of total steps (transformers 5 removed
+                                        # warmup_ratio)
+        logging_steps=10,               # print loss / grad norm / LR every 10 optimizer steps
         save_strategy="no",             # saving is done by SaveAtEpochEnds below
         save_total_limit=None,          # keep every epoch: you need to score each one
         save_only_model=True,           # weights only: ~4 GB per epoch instead of ~12 GB
                                         # with optimizer state (so no resuming mid-run)
-        bf16=True,
-        gradient_checkpointing=a.grad_checkpointing,
-        seed=a.seed,
-        report_to="none",
+        bf16=True,                      # bf16 mixed precision: accelerate wraps the model's
+                                        # forward() in bf16 autocast, so matmuls run in bf16,
+                                        # while weights, grads and AdamW state stay fp32
+                                        # (verified on a tiny Gemma, 2026-12-24)
+        gradient_checkpointing=a.grad_checkpointing,   # keep only each layer's input in
+                                        # the forward pass and recompute the rest during the
+                                        # backward: ~30% more compute, far less memory
+        seed=a.seed,                    # Trainer's own RNG (dropout etc.)
+        report_to="none",               # no wandb/tensorboard
         remove_unused_columns=False,    # "stream"/"tag"/"id" are ours, not the model's
     )
 
