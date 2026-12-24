@@ -51,6 +51,18 @@ under the watchdog:
   python mem_watchdog.py --limit-gb 30 -- python distill.py --selftest   # student = teacher; loss must be ~0
   python mem_watchdog.py --limit-gb 30 -- python distill.py --dry-run    # 4 steps, scratch dir, timing + memory
   python mem_watchdog.py --limit-gb 30 -- python distill.py              # full run (ask first)
+  python mem_watchdog.py --limit-gb 30 -- python distill.py --resume     # continue a stopped run
+
+Stopping and resuming. Every checkpoint holds the full training state: weights,
+AdamW moments, LR scheduler, RNG states and trainer state (save_only_model=False,
+~12 GB each). A marker file, COMPLETE, is written only after all of it is on disk, so
+a checkpoint cut off mid-write is never resumed from. --resume continues from the
+newest complete checkpoint with the same arguments (it refuses if a setting that
+affects training differs). The Trainer restores the optimizer, schedule and RNG and
+skips the prompts already used, so the resumed run follows the same prompt order and
+schedule as an uninterrupted one. Work after the last checkpoint (at most
+--save-steps steps) is redone. To stop a run, send SIGTERM to its watchdog, which
+passes it on.
 
 Then score every checkpoint (cloze, score_sft_eval, eval_retention) like stage 1.
 """
@@ -88,6 +100,19 @@ class Distiller(DistillationTrainer):
         super().__init__(*args, **kw)
         self.completions_path = completions_path
 
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        # On one GPU the Trainer loads the 8 GB AdamW state into CPU memory and then
+        # copies it to the GPU. Here CPU and GPU share one memory pool, so that briefly
+        # holds it twice and took a resume past the 30 GB limit. Load it straight onto
+        # the GPU instead; load_state_dict then keeps those tensors without copying.
+        opt = os.path.join(checkpoint or "", "optimizer.pt")
+        sched = os.path.join(checkpoint or "", "scheduler.pt")
+        if not (checkpoint and os.path.isfile(opt) and os.path.isfile(sched)):
+            return super()._load_optimizer_and_scheduler(checkpoint)
+        self.optimizer.load_state_dict(torch.load(opt, map_location=self.args.device, weights_only=True))
+        self.lr_scheduler.load_state_dict(torch.load(sched, map_location="cpu", weights_only=True))
+        gc.collect()
+
     def log(self, logs, start_time=None):
         # let the parent average and log the metrics, but not print rich tables
         keep, self.log_completions = self.log_completions, False
@@ -113,6 +138,29 @@ class FreeMemoryAroundSaves(TrainerCallback):
         torch.cuda.empty_cache()
 
 
+class MarkCheckpointComplete(TrainerCallback):
+    """Trainer calls on_save only after the whole checkpoint is written, so the marker
+    means 'safe to resume from'. A checkpoint without it was cut off mid-write."""
+    def on_save(self, args, state, control, **kw):
+        d = os.path.join(args.output_dir, f"checkpoint-{state.global_step}")
+        with open(os.path.join(d, COMPLETE), "w") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+
+
+COMPLETE = "COMPLETE"
+# settings that change what is trained: a resumed run must match the original on all
+RESUME_MUST_MATCH = ["student", "teacher", "prompts", "lr", "lr_scheduler", "warmup_steps",
+                     "grad_accum", "max_steps", "save_steps", "max_completion_tokens",
+                     "beta", "temperature", "seed"]
+
+
+def latest_complete_checkpoint(out):
+    done = [d for d in os.listdir(out) if d.startswith("checkpoint-")
+            and os.path.exists(os.path.join(out, d, COMPLETE))
+            and os.path.exists(os.path.join(out, d, "optimizer.pt"))]
+    return os.path.join(out, max(done, key=lambda d: int(d.split("-")[1]))) if done else None
+
+
 def load_prompts(path, dry_run, n_dry, tok):
     rows = [json.loads(l) for l in open(path)]
     if dry_run:
@@ -130,7 +178,9 @@ def main():
     # the frozen model whose behaviour the student is pulled back toward
     ap.add_argument("--teacher", default=TEACHER)
     ap.add_argument("--prompts", default=f"{ROOT}/dataset/distill_prompts_v2.jsonl")
-    ap.add_argument("--out", default=f"{ROOT}/ncert_model_distill/models/gemma_3_1B_ncert_distill_v1")
+    ap.add_argument("--out", default=None,
+                    help=f"default {ROOT}/ncert_model_distill/models/gemma_3_1B_ncert_distill_v1; "
+                         "dry runs default to a scratch dir")
     # peak learning rate for AdamW. TRL's default for full fine-tuning; 20x below stage
     # 1's 2e-5, because the goal is a small correction, not new learning
     ap.add_argument("--lr", type=float, default=1e-6)
@@ -164,6 +214,8 @@ def main():
     # order, which is what makes the LR sweep runs comparable
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--dry-run", action="store_true", help="4 steps on the longest prompts, scratch dir")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue the run in --out from its newest complete checkpoint")
     ap.add_argument("--selftest", action="store_true",
                     help="student = teacher, 2 steps: the loss must be ~0, or the pipeline is wrong")
     a = ap.parse_args()
@@ -172,11 +224,42 @@ def main():
         a.student, a.dry_run, a.lr = a.teacher, True, 0.0   # lr 0: both steps compare identical models
     if a.dry_run:
         job_tmp = os.environ.get("CLAUDE_JOB_DIR", ROOT + "/scripts/v3")
-        a.out = os.path.join(job_tmp, "tmp", "distill_selftest" if a.selftest else "distill_dry")
+        a.out = a.out or os.path.join(job_tmp, "tmp", "distill_selftest" if a.selftest else "distill_dry")
         a.max_steps = 2 if a.selftest else 4
         a.save_steps = 2
-    elif os.path.isdir(a.out) and os.listdir(a.out):
-        raise SystemExit(f"{a.out} is not empty; pick a new --out (never overwrite a checkpoint)")
+    a.out = a.out or f"{ROOT}/ncert_model_distill/models/gemma_3_1B_ncert_distill_v1"
+
+    manifest_path = os.path.join(a.out, "distill_manifest.json")
+    resume_from = None
+    if a.resume:
+        if not os.path.exists(manifest_path):
+            raise SystemExit(f"--resume: no run to resume in {a.out}")
+        old = json.load(open(manifest_path))
+        if old.get("finished"):
+            raise SystemExit(f"--resume: the run in {a.out} already finished")
+        diff = {k: (old["args"].get(k), getattr(a, k)) for k in RESUME_MUST_MATCH
+                if old["args"].get(k) != getattr(a, k)}
+        if diff:
+            raise SystemExit(f"--resume: these settings differ from the original run "
+                             f"(original, now): {diff}")
+        resume_from = latest_complete_checkpoint(a.out)
+        if resume_from:
+            print(f"resuming from {resume_from}")
+        else:
+            # No checkpoint with full state yet: run again from step 0. Checkpoints
+            # left by the stopped attempt (cut off mid-write, or weights-only from an
+            # older version of this script) are moved aside, never overwritten.
+            old_ckpts = [d for d in os.listdir(a.out) if d.startswith("checkpoint-")]
+            if old_ckpts:
+                stale = os.path.join(a.out, "stale_" + time.strftime("%Y%m%d_%H%M%S"))
+                os.makedirs(stale)
+                for d in old_ckpts:
+                    os.rename(os.path.join(a.out, d), os.path.join(stale, d))
+                print(f"moved {old_ckpts} to {stale}")
+            print("no complete checkpoint yet: restarting this run from step 0")
+    elif not a.dry_run and os.path.isdir(a.out) and os.listdir(a.out):
+        raise SystemExit(f"{a.out} is not empty; pick a new --out (never overwrite a checkpoint), "
+                         f"or pass --resume to continue the run in it")
     os.makedirs(a.out, exist_ok=True)
 
     if torch.cuda.is_available() and a.cuda_mem_cap_gb:
@@ -233,9 +316,9 @@ def main():
         logging_steps=1,                          # log loss/lengths every optimizer step
         save_strategy="steps",                    # save every save_steps optimizer steps
         save_steps=a.save_steps,
-        save_only_model=True,                     # weights only (4 GB), no optimizer state
-                                                  # (12 GB more): checkpoints are for evaluating,
-                                                  # not resuming
+        save_only_model=False,                    # full state (~12 GB: weights 4 + AdamW 8 +
+                                                  # scheduler + RNG) so a stopped run can resume
+                                                  # exactly; evals only read the weights
         log_completions=True,                     # collect sample answers (written by Distiller.log)
         report_to="none",                         # no wandb/tensorboard
         seed=a.seed,                              # prompt shuffle + sampling (see --seed)
@@ -253,17 +336,29 @@ def main():
         args=cfg,
         train_dataset=ds,
         processing_class=tok,
-        callbacks=[FreeMemoryAroundSaves()],
+        callbacks=[FreeMemoryAroundSaves(), MarkCheckpointComplete()],
         completions_path=os.path.join(a.out, "completions.jsonl"),
     )
 
-    manifest = {"args": vars(a), "n_prompts": n_prompts, "steps": steps,
-                "trl": trl.__version__, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
-    json.dump(manifest, open(os.path.join(a.out, "distill_manifest.json"), "w"), indent=2)
+    if a.resume:
+        manifest = json.load(open(manifest_path))
+        manifest.setdefault("resumes", []).append(
+            {"from": resume_from, "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        # sample completions logged after the checkpoint are redone; drop the old ones
+        cpath = os.path.join(a.out, "completions.jsonl")
+        if os.path.exists(cpath):
+            last = int(resume_from.split("-")[-1]) if resume_from else 0
+            keep = [l for l in open(cpath) if json.loads(l)["step"] <= last]
+            with open(cpath, "w") as f:
+                f.writelines(keep)
+    else:
+        manifest = {"args": vars(a), "n_prompts": n_prompts, "steps": steps,
+                    "trl": trl.__version__, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+    json.dump(manifest, open(manifest_path, "w"), indent=2)
 
     torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
-    trainer.train()
+    trainer.train(resume_from_checkpoint=resume_from)
     dt = time.time() - t0
     print(f"\n{steps} steps in {dt / 60:.1f} min ({dt / max(1, steps):.0f} s/step)")
     print(f"CUDA peak: {torch.cuda.max_memory_allocated() / 2**30:.1f} GB allocated, "
@@ -281,7 +376,7 @@ def main():
             student_tok.save_pretrained(os.path.join(a.out, d))
     manifest["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
     manifest["log_history"] = trainer.state.log_history
-    json.dump(manifest, open(os.path.join(a.out, "distill_manifest.json"), "w"), indent=2)
+    json.dump(manifest, open(manifest_path, "w"), indent=2)
     print(f"saved to {a.out}")
 
 

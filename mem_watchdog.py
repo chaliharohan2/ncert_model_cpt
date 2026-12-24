@@ -111,6 +111,20 @@ def main():
         f"{avail0:.1f} GB available): {' '.join(cmd)}")
     peak, peak_at, last_log, reason = 0.0, 0.0, 0.0, None
     t0 = time.time()
+
+    # The command runs in its own session, so a signal sent to the watchdog would not
+    # reach it. Pass SIGTERM/SIGINT on, so stopping the watchdog stops the run cleanly
+    # (needed for planned shutdowns); the loop below then waits for it to exit.
+    def forward(signum, _frame):
+        nonlocal reason
+        reason = reason or f"watchdog received signal {signum}; passed it on"
+        say(f"received signal {signum}: sending SIGTERM to the run")
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
     while proc.poll() is None:
         pids = tree(proc.pid)
         cuda = cuda_gb_by_pid()
@@ -118,11 +132,13 @@ def main():
         avail = mem_available_gb()
         if used > peak:
             peak, peak_at = used, time.time() - t0
+        over = None
         if used > a.limit_gb:
-            reason = f"run uses {used:.1f} GB, over the {a.limit_gb} GB limit"
+            over = f"run uses {used:.1f} GB, over the {a.limit_gb} GB limit"
         elif avail < a.floor_gb:
-            reason = f"machine has only {avail:.1f} GB available (floor {a.floor_gb} GB)"
-        if reason:
+            over = f"machine has only {avail:.1f} GB available (floor {a.floor_gb} GB)"
+        if over:
+            reason = over
             say(f"STOPPING: {reason}")
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
