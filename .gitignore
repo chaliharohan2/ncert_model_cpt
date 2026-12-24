@@ -219,3 +219,5 @@ __marimo__/
 
 # Model files
 models/
+# Claude Code
+CLAUDE.md
