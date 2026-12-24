@@ -240,9 +240,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", action="append", default=[],
                     help="repeatable; include google/gemma-3-1b-it as a control")
-    ap.add_argument("--eval-set", default="retention_eval.jsonl")
-    ap.add_argument("--out-dir", default="out")
-    ap.add_argument("--max-new-tokens", type=int, default=400)
+    ap.add_argument("--eval-set", default="/home/nz-dgx-spark-01/Documents/Nyalazone/"
+                    "ncert_model_content_training/dataset/retention_eval_v2.jsonl",
+                    help="v2 has 40 held-out safety prompts; v1 had none, so refusal_kept "
+                         "measured nothing")
+    ap.add_argument("--out-dir", default="/home/nz-dgx-spark-01/Documents/Nyalazone/"
+                    "ncert_model_content_training/eval_results/retention_v2")
+    ap.add_argument("--max-new-tokens", type=int, default=2048,
+                    help="must match build_replay_set.py, or long but normal answers are "
+                         "cut off and scored as degenerate")
     ap.add_argument("--reuse", action="append", default=[],
                     help="a saved generations file, to re-score without regenerating")
     ap.add_argument("--selftest", action="store_true",

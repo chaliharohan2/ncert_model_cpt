@@ -23,7 +23,9 @@ from collections import defaultdict, Counter
 ROOT = "/home/nz-dgx-spark-01/Documents/Nyalazone/ncert_model_content_training"
 EVAL_PATH = f"{ROOT}/dataset/sft_eval_v2.jsonl"
 CORPUS_PATH = f"{ROOT}/dataset/cpt_pool.jsonl"
-OUT_DIR = f"{ROOT}/eval_results/sft_eval"
+# v3: generations are no longer cut at 256 tokens (see MAX_NEW_TOKENS), so these results
+# are not comparable with eval_results/sft_eval and are kept apart from them.
+OUT_DIR = f"{ROOT}/eval_results/sft_eval_v3"
 
 # force_sft_template=True -> use the exact template SFT was trained with.
 # Use it for local checkpoints; keep the hub instruct model on its own template.
@@ -33,7 +35,9 @@ MODELS = {
     "cpt_v8":        {"path": f"{ROOT}/ncert_model_cpt/models/gemma_3_1B_pt_ncert_cpt_v8", "force_sft_template": True},
 }
 
-MAX_NEW_TOKENS = 256
+# 256 cut off gemma-3-1b-it's ordinary long answers and counted them as runaways
+# (31.7%). 1024 lets a normal answer finish; hitting it still counts as a runaway.
+MAX_NEW_TOKENS = 1024
 BATCH_SIZE = 1    # Batched, left-padded generation corrupted the first token on some items
                   # (identically across all three models, so it was the pipeline, not the
                   # models). Batch size 1 means no padding at all. Keep it at 1.
@@ -359,8 +363,13 @@ def print_table(summaries):
 
 # ---------------------------------------------------------------- main
 def main():
+    global REP_PENALTY, MAX_NEW_TOKENS
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", nargs="*", default=list(MODELS))
+    ap.add_argument("--add", action="append", default=[], metavar="NAME=PATH",
+                    help="score a local checkpoint without editing MODELS (repeatable); "
+                         "it is added to --models and uses the training template")
+    ap.add_argument("--max-new-tokens", type=int, default=MAX_NEW_TOKENS)
     ap.add_argument("--eval", default=EVAL_PATH)
     ap.add_argument("--corpus", default=CORPUS_PATH)
     ap.add_argument("--out", default=OUT_DIR)
@@ -369,8 +378,13 @@ def main():
     ap.add_argument("--repetition-penalty", type=float, default=1.0,
                     help="diagnostic only; results are written under a separate name (e.g. sft_v1_rp1.15)")
     a = ap.parse_args()
-    global REP_PENALTY
     REP_PENALTY = a.repetition_penalty
+    MAX_NEW_TOKENS = a.max_new_tokens
+    for spec in a.add:
+        name, path = spec.split("=", 1)
+        MODELS[name] = {"path": path, "force_sft_template": True}
+        if name not in a.models:
+            a.models.append(name)
     suffix = "" if REP_PENALTY == 1.0 else f"_rp{REP_PENALTY}"
 
     os.makedirs(a.out, exist_ok=True)
@@ -406,8 +420,12 @@ def main():
         print(f"[{name}] per-item scores -> scored_{name}.jsonl ; Tier B for judging -> {os.path.basename(tb)}")
 
     print_table(summaries)
-    with open(os.path.join(a.out, "summary.json"), "w") as f:
-        json.dump(summaries, f, indent=2)
+    # merge into the existing summary, so scoring one model doesn't drop the others
+    spath = os.path.join(a.out, "summary.json")
+    merged = json.load(open(spath)) if os.path.exists(spath) else {}
+    merged.update(summaries)
+    with open(spath, "w") as f:
+        json.dump(merged, f, indent=2)
 
 if __name__ == "__main__":
     main()

@@ -12,7 +12,7 @@ accumulate), mean-logprob dilutes the one discriminating token among predictable
 ones. Where the two disagree, the probe's candidate lengths are uneven and the
 result should not be trusted. The script prints that disagreement count.
 """
-import json, argparse, os
+import json, argparse, os, gc
 import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -82,19 +82,31 @@ def score(tok, model, prefix, completion):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--probes", default="eval_probes.jsonl")
+    ap.add_argument("--add", action="append", default=[], metavar="NAME=PATH",
+                    help="score this model too (repeatable)")
+    ap.add_argument("--only", action="store_true",
+                    help="score only the --add models, not the built-in MODELS list")
+    ap.add_argument("--out", default=None, help="also write the summary here as JSON")
     args = ap.parse_args()
+    models = {} if args.only else dict(MODELS)
+    for spec in args.add:
+        name, path = spec.split("=", 1)
+        models[name] = path
 
     probes = load_probes(args.probes)
     print(f"Loaded {len(probes)} probes from {args.probes}\n")
 
     summary = {}
-    for label, path in MODELS.items():
+    for label, path in models.items():
         if not (path.startswith("google/") or path.startswith("Qwen/") or os.path.isdir(path)):
             print(f"  skipping {label}: {path} not found")
             continue
         print(f"Scoring {label} ...")
         tok = AutoTokenizer.from_pretrained(path)
-        model = AutoModelForCausalLM.from_pretrained(path).to(DEVICE)
+        # fp32 explicitly: transformers 5 would otherwise load gemma-3 in bf16, and these
+        # log-prob margins are small enough for that to matter
+        model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32, device_map=DEVICE)
+        # device_map loads straight to the GPU: no 4 GB CPU copy on top of the GPU one
         model.eval()
 
         correct_sum = correct_mean = 0
@@ -134,6 +146,7 @@ def main():
             "wrong": wrong,
         }
         del model
+        gc.collect()
         torch.cuda.empty_cache()
 
     cats = ["numeric", "relational", "name", "vocabulary"]
@@ -151,6 +164,12 @@ def main():
     print(f"\nProbes {last} got wrong:")
     for pid, cat, truth, picked in summary[last]["wrong"]:
         print(f"  {pid} [{cat}]  truth={truth!r}  picked={picked!r}")
+
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        with open(args.out, "w") as f:
+            json.dump({"probes": args.probes, "summary": summary}, f, indent=1)
+        print(f"\nwrote {args.out}")
 
     print("\nWith 50 probes, a gap under ~10 points between checkpoints is within noise.")
     print("Read per-category accuracy: a numeric score near 25% is a capacity finding, not a data one.")
